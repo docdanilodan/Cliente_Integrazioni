@@ -50,6 +50,15 @@ def init_db() -> None:
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS collaboratori (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL,
+                cognome TEXT NOT NULL,
+                creato_il TEXT NOT NULL,
+                UNIQUE(nome, cognome)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS pratiche (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 cliente_id INTEGER NOT NULL,
@@ -65,23 +74,62 @@ def init_db() -> None:
                 FOREIGN KEY(cliente_id) REFERENCES clienti(id)
             )
         """)
+        # Migrazione database: aggiunge collaboratore_id ai database già esistenti.
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(clienti)").fetchall()]
+        if "collaboratore_id" not in columns:
+            conn.execute("ALTER TABLE clienti ADD COLUMN collaboratore_id INTEGER")
         conn.commit()
+
+
+def list_collaboratori() -> List[Tuple]:
+    with db_connect() as conn:
+        return conn.execute("""
+            SELECT id, nome, cognome
+            FROM collaboratori
+            ORDER BY cognome, nome
+        """).fetchall()
+
+
+def save_collaboratore(nome: str, cognome: str) -> int:
+    nome = clean(nome).title()
+    cognome = clean(cognome).title()
+    with db_connect() as conn:
+        existing = conn.execute("""
+            SELECT id FROM collaboratori
+            WHERE LOWER(nome)=LOWER(?) AND LOWER(cognome)=LOWER(?)
+        """, (nome, cognome)).fetchone()
+        if existing:
+            return int(existing[0])
+        cur = conn.execute("""
+            INSERT INTO collaboratori (nome, cognome, creato_il)
+            VALUES (?, ?, ?)
+        """, (nome, cognome, datetime.now().strftime("%d-%m-%Y %H:%M")))
+        conn.commit()
+        return int(cur.lastrowid)
 
 
 def list_clienti() -> List[Tuple]:
     with db_connect() as conn:
         return conn.execute("""
-            SELECT id, denominazione, partita_iva, sede, indirizzo, cap, provincia
-            FROM clienti
-            ORDER BY denominazione
+            SELECT c.id, c.denominazione, c.partita_iva, c.sede, c.indirizzo,
+                   c.cap, c.provincia, c.collaboratore_id,
+                   COALESCE(col.nome || ' ' || col.cognome, '') AS collaboratore
+            FROM clienti c
+            LEFT JOIN collaboratori col ON col.id = c.collaboratore_id
+            ORDER BY c.denominazione
         """).fetchall()
 
 
 def get_cliente(cliente_id: int) -> Optional[Tuple]:
     with db_connect() as conn:
         return conn.execute("""
-            SELECT id, denominazione, partita_iva, sede, indirizzo, cap, provincia, documento, creato_il
-            FROM clienti WHERE id = ?
+            SELECT c.id, c.denominazione, c.partita_iva, c.sede, c.indirizzo,
+                   c.cap, c.provincia, c.documento, c.creato_il,
+                   c.collaboratore_id,
+                   COALESCE(col.nome || ' ' || col.cognome, '') AS collaboratore
+            FROM clienti c
+            LEFT JOIN collaboratori col ON col.id = c.collaboratore_id
+            WHERE c.id = ?
         """, (cliente_id,)).fetchone()
 
 
@@ -103,12 +151,12 @@ def save_cliente(data: Dict[str, str]) -> int:
             conn.execute("""
                 UPDATE clienti
                 SET denominazione=?, partita_iva=?, sede=?, indirizzo=?, cap=?,
-                    provincia=?, documento=?
+                    provincia=?, documento=?, collaboratore_id=?
                 WHERE id=?
             """, (
                 data["denominazione"], data["partita_iva"], data["sede"],
                 data["indirizzo"], data["cap"], data["provincia"],
-                data["documento"], existing[0]
+                data["documento"], data.get("collaboratore_id"), existing[0]
             ))
             conn.commit()
             return int(existing[0])
@@ -116,12 +164,13 @@ def save_cliente(data: Dict[str, str]) -> int:
         cur = conn.execute("""
             INSERT INTO clienti (
                 denominazione, partita_iva, sede, indirizzo,
-                cap, provincia, documento, creato_il
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                cap, provincia, documento, creato_il, collaboratore_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["denominazione"], data["partita_iva"], data["sede"],
             data["indirizzo"], data["cap"], data["provincia"],
-            data["documento"], datetime.now().strftime("%d-%m-%Y %H:%M")
+            data["documento"], datetime.now().strftime("%d-%m-%Y %H:%M"),
+            data.get("collaboratore_id")
         ))
         conn.commit()
         return int(cur.lastrowid)
@@ -351,6 +400,7 @@ def build_client_report(cliente: Tuple, pratiche: List[Tuple]) -> bytes:
         ["P.IVA", cliente[2] or "-"],
         ["Sede", cliente[3] or "-"],
         ["Indirizzo", " ".join(x for x in [cliente[4], cliente[5], f"({cliente[6]})" if cliente[6] else ""] if x) or "-"],
+        ["Collaboratore", cliente[10] or "-"],
     ]
     t = Table(anag, colWidths=[4 * cm, 12 * cm])
     t.setStyle(TableStyle([
@@ -471,7 +521,7 @@ def main() -> None:
 
     page = st.sidebar.radio(
         "Menu",
-        ["Inserisci cliente", "Inserisci informazioni", "Anteprima report", "Archivio"]
+        ["Inserisci cliente", "Inserisci collaboratore", "Inserisci informazioni", "Anteprima report", "Archivio"]
     )
 
     if page == "Inserisci cliente":
@@ -480,7 +530,7 @@ def main() -> None:
 
         defaults = {
             "denominazione": "", "partita_iva": "", "sede": "",
-            "indirizzo": "", "cap": "", "provincia": "", "documento": ""
+            "indirizzo": "", "cap": "", "provincia": "", "documento": "", "collaboratore_id": None
         }
 
         if uploaded:
@@ -505,6 +555,19 @@ def main() -> None:
                 cap = st.text_input("CAP", value=data["cap"], max_chars=5)
                 provincia = st.text_input("Provincia", value=data["provincia"], max_chars=2)
 
+            collaboratori = list_collaboratori()
+            collab_options = [None] + [c[0] for c in collaboratori]
+            collab_labels = {None: "Nessun collaboratore"}
+            collab_labels.update({c[0]: f"{c[1]} {c[2]}" for c in collaboratori})
+            current_collab = data.get("collaboratore_id")
+            default_index = collab_options.index(current_collab) if current_collab in collab_options else 0
+            collaboratore_id = st.selectbox(
+                "Collaboratore",
+                options=collab_options,
+                index=default_index,
+                format_func=lambda x: collab_labels[x]
+            )
+
             salva = st.form_submit_button("💾 Salva cliente", use_container_width=True)
 
         if salva:
@@ -519,11 +582,45 @@ def main() -> None:
                     "cap": re.sub(r"\D", "", cap),
                     "provincia": clean(provincia).upper(),
                     "documento": data.get("documento", ""),
+                    "collaboratore_id": collaboratore_id,
                 })
                 st.success(f"Cliente salvato correttamente. ID: {cid}")
 
         with st.expander("Verifica testo estratto"):
             st.text_area("Testo PDF", st.session_state.get("doc_text", ""), height=260, disabled=True)
+
+    elif page == "Inserisci collaboratore":
+        st.subheader("Inserisci collaboratore")
+        st.caption("Crea l'anagrafica del collaboratore da associare ai clienti.")
+
+        with st.form("collaboratore_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            with c1:
+                nome = st.text_input("Nome")
+            with c2:
+                cognome = st.text_input("Cognome")
+            salva_collab = st.form_submit_button(
+                "💾 Salva collaboratore",
+                use_container_width=True
+            )
+
+        if salva_collab:
+            if not nome.strip() or not cognome.strip():
+                st.error("Inserire nome e cognome.")
+            else:
+                cid = save_collaboratore(nome, cognome)
+                st.success(f"Collaboratore salvato correttamente. ID: {cid}")
+
+        collaboratori = list_collaboratori()
+        if collaboratori:
+            st.write("### Collaboratori salvati")
+            st.dataframe(
+                [{"ID": c[0], "Nome": c[1], "Cognome": c[2]} for c in collaboratori],
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.info("Nessun collaboratore salvato.")
 
     elif page == "Inserisci informazioni":
         st.subheader("Inserisci informazioni pratica")
@@ -540,7 +637,8 @@ def main() -> None:
             f"**PMI:** {cliente[1]}  \n"
             f"**P.IVA:** {cliente[2] or '-'}  \n"
             f"**SEDE:** {cliente[3] or '-'}  \n"
-            f"**INDIRIZZO:** {cliente[4] or '-'}"
+            f"**INDIRIZZO:** {cliente[4] or '-'}  \n"
+            f"**COLLABORATORE:** {cliente[10] or '-'}"
         )
 
         with st.form("pratica_form", clear_on_submit=True):
@@ -592,6 +690,7 @@ def main() -> None:
             st.write(f"**P.IVA:** {cliente[2] or '-'}")
             st.write(f"**Sede:** {cliente[3] or '-'}")
             st.write(f"**Indirizzo:** {cliente[4] or '-'}")
+            st.write(f"**Collaboratore:** {cliente[10] or '-'}")
             st.write(f"**Pratiche:** {len(pratiche)}")
 
             for p in pratiche:
@@ -635,7 +734,8 @@ def main() -> None:
             st.dataframe(
                 [{
                     "ID": c[0], "PMI": c[1], "P.IVA": c[2],
-                    "Sede": c[3], "Indirizzo": c[4], "CAP": c[5], "Provincia": c[6]
+                    "Sede": c[3], "Indirizzo": c[4], "CAP": c[5],
+                    "Provincia": c[6], "Collaboratore": c[8]
                 } for c in clienti],
                 use_container_width=True, hide_index=True
             )

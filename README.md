@@ -21,3 +21,10 @@ Caricare nella cartella principale:
 
 Main file da selezionare:
 `app_financeplus_clienti_pratiche.py`
+
+## Collaboratori
+- Nuova voce di menu `Inserisci collaboratore`
+- Campi Nome e Cognome
+- Salvataggio anagrafica collaboratore
+- Menu a tendina Collaboratore nella scheda cliente
+- Collaboratore riportato in archivio e report cliente
